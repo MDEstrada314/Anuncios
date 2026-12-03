@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anuncios</title>
+  <script src="config.js"></script>
+  <style>
+    :root { --bg:#0f1115; --panel:#181b22; --line:#262a33; --text:#e8eaed; --muted:#9aa0a6; --accent:#4f8cff; }
+    * { box-sizing: border-box; }
+    html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .app { display:grid; grid-template-columns: 1fr 320px; grid-template-rows: auto 1fr; height:100vh; }
+    header { grid-column: 1 / -1; display:flex; align-items:center; gap:12px; padding:10px 16px;
+      border-bottom:1px solid var(--line); }
+    header h1 { font-size:18px; margin:0; flex:1; }
+    button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px;
+      padding:7px 12px; font-size:14px; cursor:pointer; }
+    button:hover { border-color:var(--accent); }
+    button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+    .stage { position:relative; background:#000; display:flex; align-items:center; justify-content:center; min-height:0; }
+    .stage video, .stage iframe { width:100%; height:100%; border:0; background:#000; object-fit:contain; }
+    .msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
+      padding:24px; color:var(--muted); line-height:1.5; }
+    aside { border-left:1px solid var(--line); overflow-y:auto; background:var(--panel); }
+    .item { display:flex; gap:10px; align-items:center; padding:10px 12px; border-bottom:1px solid var(--line); cursor:pointer; }
+    .item:hover { background:#1f232c; }
+    .item.active { background:#1d2a44; }
+    .item img, .item .ph { width:96px; height:54px; object-fit:cover; border-radius:6px; background:#000; flex:none; }
+    .item .name { font-size:14px; word-break:break-word; }
+    .item .num { color:var(--muted); font-size:12px; }
+    /* Modo pantalla completa: solo el video */
+    .app.kiosk { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+    .app.kiosk header, .app.kiosk aside { display:none; }
+    @media (max-width: 800px) {
+      .app { grid-template-columns: 1fr; grid-template-rows: auto 45vh 1fr; }
+      aside { border-left:0; border-top:1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+<div class="app" id="app">
+  <header>
+    <h1 id="titulo">Anuncios</h1>
+    <button id="btnTodo" class="on" title="Reproducir todos los videos desde el primero, con sonido">▶ Reproducir todo</button>
+    <button id="btnSonido" title="Activar/desactivar sonido">🔇 Sin sonido</button>
+    <button id="btnRefrescar" title="Buscar videos nuevos en Drive">⟳ Actualizar</button>
+    <button id="btnPantalla" title="Pantalla completa (Esc para salir)">⛶ Pantalla completa</button>
+  </header>
+  <main class="stage" id="stage">
+    <div class="msg" id="msg">Cargando videos…</div>
+  </main>
+  <aside id="lista"></aside>
+</div>
+
+<script>
+(() => {
+  const C = window.CONFIG || {};
+  const $ = id => document.getElementById(id);
+  const app = $("app"), stage = $("stage"), lista = $("lista"), msg = $("msg");
+
+  let videos = [];        // [{id, name, thumbnailLink}]
+  let actual = -1;        // índice del video en reproducción
+  let silencio = true;    // los navegadores solo permiten autoplay sin sonido
+
+  $("titulo").textContent = C.TITULO || "Anuncios";
+  document.title = C.TITULO || "Anuncios";
+
+  function mostrarMensaje(texto) {
+    stage.innerHTML = "";
+    msg.innerHTML = texto;
+    stage.appendChild(msg);
+  }
+
+  // ---------- Leer la carpeta de Drive ----------
+  async function cargarVideos() {
+    if (!C.API_KEY || C.API_KEY.startsWith("PEGA_") || !C.FOLDER_ID || C.FOLDER_ID.startsWith("PEGA_")) {
+      mostrarMensaje("Falta configurar <b>API_KEY</b> y <b>FOLDER_ID</b> en el archivo <code>config.js</code>.");
+      return;
+    }
+    const q = `'${C.FOLDER_ID}' in parents and mimeType contains 'video/' and trashed = false`;
+    const params = new URLSearchParams({
+      q, key: C.API_KEY, orderBy: "name", pageSize: "1000",
+      fields: "files(id,name,mimeType,thumbnailLink)",
+      supportsAllDrives: "true", includeItemsFromAllDrives: "true",
+    });
+    try {
+      const r = await fetch("https://www.googleapis.com/drive/v3/files?" + params);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error?.message || r.statusText);
+
+      const nuevos = data.files || [];
+      const idActual = videos[actual]?.id;
+      const cambio = nuevos.map(v => v.id).join() !== videos.map(v => v.id).join();
+      videos = nuevos;
+      if (cambio) pintarLista();
+
+      if (!videos.length) {
+        actual = -1;
+        mostrarMensaje("No hay videos en la carpeta todavía.<br>Sube uno a Drive y pulsa ⟳ Actualizar.");
+        return;
+      }
+      // Si el video que se estaba viendo sigue existiendo, no lo interrumpimos
+      const idx = videos.findIndex(v => v.id === idActual);
+      if (idx >= 0) { actual = idx; marcarActivo(); }
+      else reproducir(0);
+    } catch (e) {
+      mostrarMensaje("No se pudo leer la carpeta de Drive:<br><b>" + e.message + "</b><br><br>" +
+        "Revisa que la carpeta esté compartida como «Cualquier persona con el enlace» y que la API key sea correcta.");
+    }
+  }
+
+  function pintarLista() {
+    lista.innerHTML = "";
+    videos.forEach((v, i) => {
+      const el = document.createElement("div");
+      el.className = "item";
+      el.dataset.i = i;
+      const thumb = v.thumbnailLink
+        ? `<img src="${v.thumbnailLink}" alt="" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">`
+        : `<div class="ph"></div>`;
+      el.innerHTML = `${thumb}<div><div class="num">${i + 1}</div><div class="name"></div></div>`;
+      el.querySelector(".name").textContent = v.name.replace(/\.[^.]+$/, "");
+      el.onclick = () => reproducir(i);
+      lista.appendChild(el);
+    });
+    marcarActivo();
+  }
+
+  function marcarActivo() {
+    lista.querySelectorAll(".item").forEach(el => el.classList.toggle("active", +el.dataset.i === actual));
+  }
+
+  // ---------- Reproductor ----------
+  function reproducir(i) {
+    if (!videos.length) return;
+    actual = ((i % videos.length) + videos.length) % videos.length;
+    marcarActivo();
+    const v = videos[actual];
+
+    // Reproductor propio: permite autoplay y pasar al siguiente al terminar
+    const video = document.createElement("video");
+    video.src = `https://www.googleapis.com/drive/v3/files/${v.id}?alt=media&key=${C.API_KEY}`;
+    video.controls = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = silencio;
+    video.onended = () => reproducir(actual + 1);   // siguiente; al final vuelve al primero
+    video.onvolumechange = () => { silencio = video.muted; pintarBotonSonido(); };
+    // Si Drive no deja reproducirlo directo, usamos el reproductor de Drive como respaldo
+    video.onerror = () => usarIframe(v);
+
+    stage.innerHTML = "";
+    stage.appendChild(video);
+    video.play().catch(() => {
+      // El navegador bloqueó el autoplay con sonido: reintentar sin sonido
+      silencio = true; video.muted = true; pintarBotonSonido(); video.play().catch(() => {});
+    });
+  }
+
+  function usarIframe(v) {
+    const f = document.createElement("iframe");
+    f.src = `https://drive.google.com/file/d/${v.id}/preview`;
+    f.allow = "autoplay; fullscreen";
+    f.allowFullscreen = true;
+    stage.innerHTML = "";
+    stage.appendChild(f);
+    // Con el reproductor de Drive no se sabe cuándo termina el video,
+    // así que aquí no pasa al siguiente automáticamente.
+  }
+
+  // ---------- Botones ----------
+  function pintarBotonSonido() {
+    $("btnSonido").textContent = silencio ? "🔇 Sin sonido" : "🔊 Con sonido";
+    $("btnSonido").classList.toggle("on", !silencio);
+  }
+  $("btnSonido").onclick = () => {
+    silencio = !silencio;
+    const v = stage.querySelector("video");
+    if (v) { v.muted = silencio; v.play().catch(() => {}); }
+    pintarBotonSonido();
+  };
+  // Reproducir todo: desde el primer video, con sonido, y sigue con los demás en bucle.
+  // Como el usuario hizo clic, el navegador sí permite el sonido.
+  $("btnTodo").onclick = () => {
+    if (!videos.length) return;
+    silencio = false;
+    pintarBotonSonido();
+    reproducir(0);
+  };
+  $("btnRefrescar").onclick = cargarVideos;
+  $("btnPantalla").onclick = () => {
+    app.classList.add("kiosk");
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  };
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement) app.classList.remove("kiosk");
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "ArrowRight") reproducir(actual + 1);
+    if (e.key === "ArrowLeft") reproducir(actual - 1);
+  });
+
+  // Abrir con ?pantalla=1 al final del enlace para entrar directo en modo solo-video
+  if (new URLSearchParams(location.search).has("pantalla")) app.classList.add("kiosk");
+
+  pintarBotonSonido();
+  cargarVideos();
+  setInterval(cargarVideos, (C.REFRESCAR_MINUTOS || 5) * 60 * 1000);
+})();
+</script>
+</body>
+</html>
