@@ -22,6 +22,16 @@
     .stage video, .stage iframe { width:100%; height:100%; border:0; background:#000; object-fit:contain; }
     .msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center;
       padding:24px; color:var(--muted); line-height:1.5; }
+    /* Botón de sonido: rojo = sin sonido, verde = con sonido */
+    #btnSonido { font-weight:600; color:#fff; }
+    #btnSonido.sonido-off { background:#d93025; border-color:#d93025; }
+    #btnSonido.sonido-on  { background:#1e8e3e; border-color:#1e8e3e; }
+    #btnSonido:hover { filter:brightness(1.15); }
+    .estado { font-size:12px; color:var(--muted); margin-top:2px; }
+    .estado.ok { color:#34a853; }
+    .estado.err { color:#ea4335; }
+    .aviso { position:absolute; top:12px; left:50%; transform:translateX(-50%); background:rgba(0,0,0,.75);
+      color:#fff; padding:6px 14px; border-radius:20px; font-size:14px; pointer-events:none; }
     .inicio { display:flex; flex-direction:column; align-items:center; gap:14px; text-align:center; padding:24px; }
     button.grande { font-size:26px; padding:18px 40px; border-radius:14px; background:var(--accent);
       border-color:var(--accent); color:#fff; font-weight:600; }
@@ -68,33 +78,78 @@
   let actual = -1;        // índice del video en reproducción
   let silencio = true;    // los navegadores solo permiten autoplay sin sonido
 
-  $("titulo").textContent = C.TITULO || "Anuncios";
-  document.title = C.TITULO || "Anuncios";
-
   function mostrarMensaje(texto) {
     stage.innerHTML = "";
     msg.innerHTML = texto;
     stage.appendChild(msg);
   }
 
+  // ---------- Día de la semana ----------
+  const DIAS = ["domingo", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado"];
+  // quita tildes y mayúsculas: "Miércoles" -> "miercoles"
+  const normalizar = s => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+  // Fecha de hoy. Para probar otra fecha: agrega ?fecha=2026-12-31 al final del enlace
+  function fechaDeHoy() {
+    const f = new URLSearchParams(location.search).get("fecha");
+    const m = f && f.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date();
+  }
+  // Para probar otro día de la semana: agrega ?dia=martes al final del enlace
+  function diaDeHoy() {
+    const forzado = normalizar(new URLSearchParams(location.search).get("dia") || "");
+    return DIAS.includes(forzado) ? forzado : DIAS[fechaDeHoy().getDay()];
+  }
+  // ¿Hoy es el último <dia> del mes? (sí, si dentro de 7 días ya es otro mes)
+  function esUltimoDelMes(dia) {
+    const hoy = fechaDeHoy();
+    if (DIAS[hoy.getDay()] !== dia) return false;
+    const en7 = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() + 7);
+    return en7.getMonth() !== hoy.getMonth();
+  }
+  const ESPECIALES = (C.ESPECIALES || []).map(e => ({ carpeta: normalizar(e.carpeta), ultimo: normalizar(e.ultimo) }));
+  const nombreBonito = d => ({ miercoles: "Miércoles", sabado: "Sábado" }[d] || d[0].toUpperCase() + d.slice(1));
+
   // ---------- Leer la carpeta de Drive ----------
+  async function listar(q) {
+    const params = new URLSearchParams({
+      q: q + " and trashed = false", key: C.API_KEY, orderBy: "name", pageSize: "1000",
+      fields: "files(id,name,mimeType,thumbnailLink,size,modifiedTime)",
+      supportsAllDrives: "true", includeItemsFromAllDrives: "true",
+    });
+    const r = await fetch("https://www.googleapis.com/drive/v3/files?" + params);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error?.message || r.statusText);
+    return data.files || [];
+  }
+
   async function cargarVideos() {
     if (!C.API_KEY || C.API_KEY.startsWith("PEGA_") || !C.FOLDER_ID || C.FOLDER_ID.startsWith("PEGA_")) {
       mostrarMensaje("Falta configurar <b>API_KEY</b> y <b>FOLDER_ID</b> en el archivo <code>config.js</code>.");
       return;
     }
-    const q = `'${C.FOLDER_ID}' in parents and mimeType contains 'video/' and trashed = false`;
-    const params = new URLSearchParams({
-      q, key: C.API_KEY, orderBy: "name", pageSize: "1000",
-      fields: "files(id,name,mimeType,thumbnailLink)",
-      supportsAllDrives: "true", includeItemsFromAllDrives: "true",
-    });
-    try {
-      const r = await fetch("https://www.googleapis.com/drive/v3/files?" + params);
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.error?.message || r.statusText);
+    const hoy = diaDeHoy();
+    const titulo = `${C.TITULO || "Anuncios"} · ${nombreBonito(hoy)}`;
+    $("titulo").textContent = titulo;
+    document.title = titulo;
 
-      const nuevos = data.files || [];
+    try {
+      // Contenido de la carpeta principal: subcarpetas (días) y videos sueltos
+      const raiz = await listar(`'${C.FOLDER_ID}' in parents and (mimeType contains 'video/' or mimeType = 'application/vnd.google-apps.folder')`);
+      // Videos sueltos en la carpeta principal = se muestran TODOS los días
+      const generales = raiz.filter(f => f.mimeType.startsWith("video/"));
+      // Carpetas cuyo nombre incluye el día de hoy (ej. "Martes", "Martes y Jueves")
+      const carpetas = raiz.filter(f => f.mimeType === "application/vnd.google-apps.folder");
+      const especial = c => ESPECIALES.find(e => e.carpeta === normalizar(c.name).trim());
+      const carpetasHoy = carpetas.filter(c => !especial(c) && normalizar(c.name).includes(hoy));
+      // Carpetas especiales (ej. santaCena): solo el último jueves del mes
+      const especialesHoy = carpetas.filter(c => especial(c) && esUltimoDelMes(especial(c).ultimo));
+
+      const delDia = [];
+      for (const c of [...carpetasHoy, ...especialesHoy])
+        delDia.push(...await listar(`'${c.id}' in parents and mimeType contains 'video/'`));
+
+      const nuevos = [...delDia, ...generales];
       const idActual = videos[actual]?.id;
       const cambio = nuevos.map(v => v.id).join() !== videos.map(v => v.id).join();
       videos = nuevos;
@@ -102,7 +157,8 @@
 
       if (!videos.length) {
         actual = -1;
-        mostrarMensaje("No hay videos en la carpeta todavía.<br>Sube uno a Drive y pulsa ⟳ Actualizar.");
+        mostrarMensaje(`No hay anuncios para hoy (${nombreBonito(hoy)}).<br>` +
+          `Crea en Drive una carpeta llamada «${nombreBonito(hoy)}» dentro de la carpeta principal y sube ahí los videos.`);
         return;
       }
       // Si el video que se estaba viendo sigue existiendo, no lo interrumpimos
@@ -110,6 +166,8 @@
       if (idx >= 0) { actual = idx; marcarActivo(); }
       else if (actual >= 0) reproducir(0);   // el video que sonaba fue borrado: seguir con el primero
       else mostrarInicio();                  // al abrir la página no se reproduce nada todavía
+
+      revisarMemoria();                      // descargar en memoria los que falten
     } catch (e) {
       mostrarMensaje("No se pudo leer la carpeta de Drive:<br><b>" + e.message + "</b><br><br>" +
         "Revisa que la carpeta esté compartida como «Cualquier persona con el enlace» y que la API key sea correcta.");
@@ -135,12 +193,106 @@
       const thumb = v.thumbnailLink
         ? `<img src="${v.thumbnailLink}" alt="" referrerpolicy="no-referrer" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">`
         : `<div class="ph"></div>`;
-      el.innerHTML = `${thumb}<div><div class="num">${i + 1}</div><div class="name"></div></div>`;
+      el.innerHTML = `${thumb}<div><div class="num">${i + 1}</div><div class="name"></div>` +
+        `<div class="estado" data-id="${v.id}"></div></div>`;
       el.querySelector(".name").textContent = v.name.replace(/\.[^.]+$/, "");
-      el.onclick = () => reproducir(i);
+      // Al elegir un video a mano se activa el sonido (el clic lo permite)
+      el.onclick = () => { silencio = false; pintarBotonSonido(); reproducir(i); };
       lista.appendChild(el);
     });
     marcarActivo();
+    videos.forEach(v => pintarEstado(v.id));
+  }
+
+  // ---------- Pre-descarga en MEMORIA (temporal) ----------
+  // Los videos se descargan completos (de a uno, para no saturar Drive) y se guardan solo en la
+  // memoria de la página. No se guarda nada en el disco: al cerrar o recargar la página se borran.
+  // Se guardan como máximo LIMITE_MB: el video actual y los siguientes que quepan.
+  const LIMITE_MB = C.MEMORIA_MB || 600;
+  const memoria = new Map();               // id -> Blob (video ya descargado)
+  const estado = {};                       // id -> "ok" | "error" | 0..100 (porcentaje)
+  const fallos = {};                       // id -> descargas fallidas
+  let descargando = false;
+  let blobActual = null;                   // URL del video en memoria que se está mostrando
+  let idDesdeDrive = null;                 // video que se está transmitiendo directo desde Drive
+
+  const urlDrive = v => `https://www.googleapis.com/drive/v3/files/${v.id}?alt=media&key=${C.API_KEY}`;
+
+  function pintarEstado(id) {
+    const el = lista.querySelector(`.estado[data-id="${id}"]`);
+    if (!el) return;
+    const e = estado[id];
+    el.className = "estado" + (e === "ok" ? " ok" : e === "error" ? " err" : "");
+    el.textContent = e === "ok" ? "✓ Listo" : e === "error" ? "⚠ Se verá desde Drive"
+      : typeof e === "number" ? `⬇ Descargando ${e}%` : "En espera";
+  }
+
+  // Decide qué videos conviene tener en memoria: el actual y los siguientes, hasta el límite.
+  // Libera los que ya no entran y devuelve el próximo que hay que descargar.
+  function planificar() {
+    if (!videos.length) return null;
+    const inicio = Math.max(actual, 0);
+    const orden = videos.map((_, n) => videos[(inicio + n) % videos.length]);
+    let libre = LIMITE_MB * 1024 * 1024;
+    const conservar = new Set();
+    for (const v of orden) {
+      const tam = +v.size || 0;
+      if (conservar.size > 0 && tam > libre) break;     // ya no cabe (pero siempre al menos uno)
+      conservar.add(v.id);
+      libre -= tam;
+    }
+    // Liberar memoria de los que ya no hacen falta (ej. el que se acaba de ver, o de otro día)
+    for (const id of [...memoria.keys()]) {
+      if (!conservar.has(id)) { memoria.delete(id); delete estado[id]; pintarEstado(id); }
+    }
+    return orden.find(v => conservar.has(v.id) && !memoria.has(v.id) &&
+      v.id !== idDesdeDrive && (fallos[v.id] || 0) < 3) || null;
+  }
+
+  async function descargarPendientes() {
+    if (descargando) return;
+    descargando = true;
+    try {
+      let v;
+      while ((v = planificar())) {
+        try {
+          await descargar(v);
+        } catch (e) {
+          fallos[v.id] = (fallos[v.id] || 0) + 1;
+          if (fallos[v.id] >= 3) estado[v.id] = "error";
+          else { delete estado[v.id]; await new Promise(r => setTimeout(r, 10000 * fallos[v.id])); }
+          pintarEstado(v.id);
+        }
+      }
+    } finally { descargando = false; }
+  }
+
+  async function descargar(v) {
+    estado[v.id] = 0; pintarEstado(v.id);
+    const r = await fetch(urlDrive(v));
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const total = +r.headers.get("content-length") || +v.size || 0;
+    const lector = r.body.getReader(), partes = [];
+    let recibido = 0, ultimo = -1;
+    for (;;) {
+      const { done, value } = await lector.read();
+      if (done) break;
+      partes.push(value); recibido += value.length;
+      const pct = total ? Math.min(99, Math.floor(recibido * 100 / total)) : 0;
+      if (pct !== ultimo) { estado[v.id] = ultimo = pct; pintarEstado(v.id); }
+    }
+    if (total && recibido < total) throw new Error("descarga incompleta");
+    if (!videos.some(x => x.id === v.id)) return;     // lo quitaron de la lista mientras bajaba
+    memoria.set(v.id, new Blob(partes, { type: v.mimeType || "video/mp4" }));
+    estado[v.id] = "ok"; pintarEstado(v.id);
+  }
+
+  // Al recargar la lista: olvidar errores viejos y seguir descargando lo que falte
+  function revisarMemoria() {
+    for (const id in fallos) delete fallos[id];
+    for (const v of videos) if (estado[v.id] === "error") delete estado[v.id];
+    videos.forEach(v => pintarEstado(v.id));
+    descargarPendientes();
   }
 
   function marcarActivo() {
@@ -148,33 +300,90 @@
   }
 
   // ---------- Reproductor ----------
-  function reproducir(i) {
+  let vigilante = null;     // temporizador que detecta si el video se quedó trabado
+  const MAX_REINTENTOS = 4;
+
+  // desde = segundo donde continuar (al reintentar), intentos = reintentos ya hechos
+  function reproducir(i, desde = 0, intentos = 0) {
     if (!videos.length) return;
     actual = ((i % videos.length) + videos.length) % videos.length;
     marcarActivo();
     const v = videos[actual];
+    clearInterval(vigilante);
 
     // Reproductor propio: permite autoplay y pasar al siguiente al terminar
     const video = document.createElement("video");
-    video.src = `https://www.googleapis.com/drive/v3/files/${v.id}?alt=media&key=${C.API_KEY}`;
+    let desdeCache = false;
     video.controls = true;
     video.autoplay = true;
     video.playsInline = true;
+    video.preload = "auto";
     video.muted = silencio;
+    if (desde > 0) video.addEventListener("loadedmetadata", () => { video.currentTime = desde; }, { once: true });
+
+    let ultimoTiempo = desde;
+    video.ontimeupdate = () => { if (video.currentTime > 0) ultimoTiempo = video.currentTime; };
+    video.onplaying = () => { intentos = 0; };      // volvió a fluir: reiniciar contador
     video.onended = () => reproducir(actual + 1);   // siguiente; al final vuelve al primero
     video.onvolumechange = () => { silencio = video.muted; pintarBotonSonido(); };
-    // Si Drive no deja reproducirlo directo, usamos el reproductor de Drive como respaldo
-    video.onerror = () => usarIframe(v);
+
+    // Si Drive corta la conexión, reintentar desde el mismo segundo (esperando un poco más cada vez).
+    // Solo si falla varias veces seguidas se usa el reproductor de Drive como respaldo.
+    const reintentar = () => {
+      clearInterval(vigilante);
+      if (!stage.contains(video)) return;
+      if (desdeCache) {
+        // La copia en memoria está dañada: descartarla y seguir desde Drive
+        memoria.delete(v.id); fallos[v.id] = 3; estado[v.id] = "error"; pintarEstado(v.id);
+        reproducir(actual, ultimoTiempo, intentos);
+        return;
+      }
+      if (intentos < MAX_REINTENTOS) {
+        mostrarAviso("Reconectando…");
+        setTimeout(() => { if (stage.contains(video)) reproducir(actual, ultimoTiempo, intentos + 1); }, 1500 * (intentos + 1));
+      } else usarIframe(v);
+    };
+    video.onerror = reintentar;
+
+    // Vigilante: si debería estar reproduciendo pero el tiempo no avanza en 15 s, reconectar
+    let quieto = 0, tPrevio = -1;
+    vigilante = setInterval(() => {
+      if (!stage.contains(video)) return clearInterval(vigilante);
+      const trabado = !video.paused && !video.ended && video.currentTime === tPrevio;
+      quieto = trabado ? quieto + 1 : 0;
+      tPrevio = video.currentTime;
+      if (quieto >= 3) reintentar();               // 3 revisiones × 5 s = 15 s trabado
+    }, 5000);
 
     stage.innerHTML = "";
     stage.appendChild(video);
-    video.play().catch(() => {
-      // El navegador bloqueó el autoplay con sonido: reintentar sin sonido
+
+    // Si el video ya está descargado se reproduce desde la memoria; si no, se transmite desde Drive
+    const blob = memoria.get(v.id);
+    if (blobActual) URL.revokeObjectURL(blobActual);
+    blobActual = blob ? URL.createObjectURL(blob) : null;
+    desdeCache = !!blob;
+    idDesdeDrive = blob ? null : v.id;   // no descargar a la vez el mismo video que se transmite
+    video.src = blob ? blobActual : urlDrive(v);
+    video.play().catch(e => {
+      // Solo si el navegador bloqueó el autoplay CON SONIDO se silencia.
+      // Otros errores (ej. Drive no entregó el video) no deben quitar el sonido.
+      if (e.name !== "NotAllowedError" || video.muted) return;
       silencio = true; video.muted = true; pintarBotonSonido(); video.play().catch(() => {});
     });
+    descargarPendientes();                // liberar el video anterior y bajar el siguiente
+  }
+
+  // Mensajito sobre el video (ej. "Reconectando…")
+  function mostrarAviso(texto) {
+    const a = document.createElement("div");
+    a.className = "aviso";
+    a.textContent = texto;
+    stage.appendChild(a);
   }
 
   function usarIframe(v) {
+    clearInterval(vigilante);
     const f = document.createElement("iframe");
     f.src = `https://drive.google.com/file/d/${v.id}/preview`;
     f.allow = "autoplay; fullscreen";
@@ -188,7 +397,8 @@
   // ---------- Botones ----------
   function pintarBotonSonido() {
     $("btnSonido").textContent = silencio ? "🔇 Sin sonido" : "🔊 Con sonido";
-    $("btnSonido").classList.toggle("on", !silencio);
+    $("btnSonido").classList.toggle("sonido-on", !silencio);
+    $("btnSonido").classList.toggle("sonido-off", silencio);
   }
   $("btnSonido").onclick = () => {
     silencio = !silencio;

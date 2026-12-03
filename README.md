@@ -28,6 +28,24 @@ Abre `config.js` y pega la **API_KEY** y el **FOLDER_ID**.
 2. En el repositorio: **Settings → Pages → Source: Deploy from a branch → Branch: `main` / `(root)`** → Save.
 3. En un minuto la página estará en `https://TU-USUARIO.github.io/anuncios/`.
 
+## Anuncios por día
+Dentro de la carpeta principal crea subcarpetas con el nombre del día (`Lunes`, `Martes`, `Miércoles`...):
+```
+Anuncios/                 (carpeta principal, la del FOLDER_ID)
+├── Martes/               → solo los martes
+├── Jueves/               → solo los jueves
+├── Martes y Jueves/      → martes y jueves (vale cualquier nombre que contenga el día)
+└── video.mp4             → videos sueltos aquí: TODOS los días
+```
+- No importan mayúsculas ni tildes (`miercoles` = `Miércoles`).
+- Se usa el día del dispositivo que abre la página.
+- Para probar otro día: `https://.../Anuncios/?dia=jueves`
+
+### Carpetas especiales (último jueves del mes)
+La carpeta `santaCena` (dentro de la carpeta principal) solo se muestra el **último jueves de cada mes**,
+y sus videos se suman a los de la carpeta `Jueves`. Se configura en `config.js` → `ESPECIALES`.
+Para probar una fecha concreta: `https://.../Anuncios/?fecha=2026-12-31`
+
 ## Uso
 - Los videos se reproducen en orden alfabético por nombre (renómbralos `01 ...`, `02 ...` para elegir el orden).
 - Empiezan **sin sonido** (los navegadores no permiten reproducir automáticamente con sonido); pulsa 🔇 para activarlo.
@@ -37,4 +55,7 @@ Abre `config.js` y pega la **API_KEY** y el **FOLDER_ID**.
 
 ## Notas
 - Después de subir un video, Drive puede tardar unos minutos en procesarlo.
-- Si un video no se puede reproducir directo, la página usa el reproductor de Drive; en ese caso no pasa solo al siguiente.
+- Si Drive corta un video, la página reintenta desde el mismo segundo; si falla varias veces usa el reproductor
+  de Drive (en ese caso no pasa solo al siguiente).
+- Mientras la página está abierta, los próximos videos se pre-descargan en memoria (máximo `MEMORIA_MB` en
+  `config.js`, 600 MB por defecto). No se guarda nada en el disco: al cerrar la página se borra.
