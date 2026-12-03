@@ -37,6 +37,7 @@
       border-color:var(--accent); color:#fff; font-weight:600; }
     button.grande:hover { filter:brightness(1.1); }
     .inicio .sub { color:var(--muted); font-size:14px; }
+    .inicio .fin { color:#34a853; font-size:18px; font-weight:600; }
     aside { border-left:1px solid var(--line); overflow-y:auto; background:var(--panel); }
     .item { display:flex; gap:10px; align-items:center; padding:10px 12px; border-bottom:1px solid var(--line); cursor:pointer; }
     .item:hover { background:#1f232c; }
@@ -175,9 +176,10 @@
   }
 
   // Pantalla inicial: botón grande en el centro
-  function mostrarInicio() {
+  function mostrarInicio(aviso = "") {
     stage.innerHTML = `
       <div class="inicio">
+        ${aviso ? `<div class="fin">${aviso}</div>` : ""}
         <button class="grande" id="btnTodoCentro">▶ Reproducir todo</button>
         <div class="sub">${videos.length} video${videos.length === 1 ? "" : "s"} · o elige uno de la lista</div>
       </div>`;
@@ -231,8 +233,8 @@
   // Libera los que ya no entran y devuelve el próximo que hay que descargar.
   function planificar() {
     if (!videos.length) return null;
-    const inicio = Math.max(actual, 0);
-    const orden = videos.map((_, n) => videos[(inicio + n) % videos.length]);
+    // Del video actual hasta el final de la lista (la lista ya no vuelve a empezar)
+    const orden = videos.slice(Math.max(actual, 0));
     let libre = LIMITE_MB * 1024 * 1024;
     const conservar = new Set();
     for (const v of orden) {
@@ -245,9 +247,25 @@
     for (const id of [...memoria.keys()]) {
       if (!conservar.has(id)) { memoria.delete(id); delete estado[id]; pintarEstado(id); }
     }
+    // El video que se transmite desde Drive no se descarga. En la pantalla de inicio se salta el
+    // primero, porque al pulsar "Reproducir todo" ese se transmite directo y se descarga el 2.º
+    const saltar = actual < 0 ? videos[0].id : idDesdeDrive;
     return orden.find(v => conservar.has(v.id) && !memoria.has(v.id) &&
-      v.id !== idDesdeDrive && (fallos[v.id] || 0) < 3) || null;
+      v.id !== saltar && (fallos[v.id] || 0) < 3) || null;
   }
+
+  // ¿Cuántos segundos tiene ya cargados por delante el video que se está transmitiendo desde Drive?
+  function colchonDrive() {
+    const vid = stage.querySelector("video");
+    if (!vid || !idDesdeDrive || vid.ended) return Infinity;
+    for (let k = 0; k < vid.buffered.length; k++)
+      if (vid.buffered.start(k) <= vid.currentTime + 0.5 && vid.currentTime <= vid.buffered.end(k)) {
+        if (vid.duration && vid.buffered.end(k) >= vid.duration - 0.5) return Infinity;   // ya cargó hasta el final
+        return vid.buffered.end(k) - vid.currentTime;
+      }
+    return 0;
+  }
+  const COLCHON_SEG = 30;   // la descarga en segundo plano espera si el video actual tiene menos de 30 s cargados
 
   async function descargarPendientes() {
     if (descargando) return;
@@ -258,6 +276,7 @@
         try {
           await descargar(v);
         } catch (e) {
+          if (e.name === "AbortError") { delete estado[v.id]; pintarEstado(v.id); continue; }  // cancelada a propósito
           fallos[v.id] = (fallos[v.id] || 0) + 1;
           if (fallos[v.id] >= 3) estado[v.id] = "error";
           else { delete estado[v.id]; await new Promise(r => setTimeout(r, 10000 * fallos[v.id])); }
@@ -267,14 +286,27 @@
     } finally { descargando = false; }
   }
 
+  let descargaActual = null;               // { id, ctrl } para poder cancelarla
+
   async function descargar(v) {
     estado[v.id] = 0; pintarEstado(v.id);
-    const r = await fetch(urlDrive(v));
-    if (!r.ok) throw new Error("HTTP " + r.status);
+    const ctrl = new AbortController();
+    descargaActual = { id: v.id, ctrl };
+    try {
+      const r = await fetch(urlDrive(v), { signal: ctrl.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      await leerDescarga(v, r, ctrl.signal);
+    } finally { descargaActual = null; }
+  }
+
+  async function leerDescarga(v, r, senal) {
     const total = +r.headers.get("content-length") || +v.size || 0;
     const lector = r.body.getReader(), partes = [];
     let recibido = 0, ultimo = -1;
     for (;;) {
+      // Prioridad al video que se está viendo: si tiene poco cargado, la descarga espera
+      while (colchonDrive() < COLCHON_SEG && !senal.aborted) await new Promise(res => setTimeout(res, 1000));
+      if (senal.aborted) throw new DOMException("cancelada", "AbortError");
       const { done, value } = await lector.read();
       if (done) break;
       partes.push(value); recibido += value.length;
@@ -324,7 +356,8 @@
     let ultimoTiempo = desde;
     video.ontimeupdate = () => { if (video.currentTime > 0) ultimoTiempo = video.currentTime; };
     video.onplaying = () => { intentos = 0; };      // volvió a fluir: reiniciar contador
-    video.onended = () => reproducir(actual + 1);   // siguiente; al final vuelve al primero
+    // Al terminar: pasar al siguiente; si era el último, detenerse (no vuelve a empezar)
+    video.onended = () => actual < videos.length - 1 ? reproducir(actual + 1) : terminar();
     video.onvolumechange = () => { silencio = video.muted; pintarBotonSonido(); };
 
     // Si Drive corta la conexión, reintentar desde el mismo segundo (esperando un poco más cada vez).
@@ -364,6 +397,7 @@
     blobActual = blob ? URL.createObjectURL(blob) : null;
     desdeCache = !!blob;
     idDesdeDrive = blob ? null : v.id;   // no descargar a la vez el mismo video que se transmite
+    if (!blob && descargaActual?.id === v.id) descargaActual.ctrl.abort();   // si se estaba bajando, cancelar
     video.src = blob ? blobActual : urlDrive(v);
     video.play().catch(e => {
       // Solo si el navegador bloqueó el autoplay CON SONIDO se silencia.
@@ -372,6 +406,18 @@
       silencio = true; video.muted = true; pintarBotonSonido(); video.play().catch(() => {});
     });
     descargarPendientes();                // liberar el video anterior y bajar el siguiente
+  }
+
+  // Fin de la lista: salir de pantalla completa y volver a la pantalla de inicio
+  function terminar() {
+    clearInterval(vigilante);
+    if (blobActual) { URL.revokeObjectURL(blobActual); blobActual = null; }
+    idDesdeDrive = null;
+    actual = -1;
+    marcarActivo();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    mostrarInicio("✓ Se reprodujeron todos los videos");
+    descargarPendientes();
   }
 
   // Mensajito sobre el video (ej. "Reconectando…")

@@ -1,6 +1,6 @@
 # Anuncios — videos desde Google Drive
 
-Página que lee los videos de una carpeta de Google Drive y los reproduce uno tras otro, en bucle.
+Página que lee los videos de una carpeta de Google Drive y los reproduce uno tras otro; al terminar el último se detiene (y sale de pantalla completa).
 Para agregar o quitar videos, solo hay que subirlos o borrarlos en la carpeta de Drive.
 
 ## 1. Preparar la carpeta de Drive
